@@ -52,14 +52,19 @@ npm start
 الغرفة بتستوعب تلفونين بس. التالت بيجيهو `room-full`.
 
 ## Email OTP (Hamsa)
-- `POST /auth/request-otp` {email} -> {ok, requestId}; sends a plain-text
-  6-digit code (no links/images), plain text only. No Firestore write.
-  Mailjet (HTTPS, 15s timeout) is tried first; Gmail SMTP is used only
-  when Mailjet is not configured (Render free blocks SMTP ports).
-- `POST /auth/verify-otp` {requestId, code} -> {ok, email, signInLink}.
-- Render env: `MAILJET_API_KEY`, `MAILJET_SECRET_KEY`,
-  `MAILJET_SENDER_EMAIL` (plain-text only, no HTML/tracking), or
-  `GMAIL_SENDER_EMAIL` + `GMAIL_APP_PASSWORD`; optional `OTP_PEPPER`,
-  and for minting the Firebase link `FIREBASE_SERVICE_ACCOUNT_JSON` +
-  `FIREBASE_PROJECT=hamsa-hamdi-app`.
+- `POST /auth/request-otp` {email} -> {ok, requestId}; sends a 6-digit
+  code (no links), text+HTML. No Firestore write. Re-requesting within
+  60s returns the same requestId (`reused:true`) instead of 429.
+  Provider order, all HTTPS: Gmail API first (aligned SPF/DKIM, inbox),
+  then Mailjet (one retry on transient failure); Gmail SMTP only when
+  neither is configured (Render free blocks SMTP ports).
+- `POST /auth/verify-otp` {requestId, code} -> {ok, email, signInLink};
+  503 `login_not_configured` (code stays usable) when the Firebase
+  service account is missing. 429 carries `retryAfter` seconds.
+- `GET /auth/health` -> which providers are configured (booleans only).
+- Render env: `GMAIL_API_CLIENT_ID`, `GMAIL_API_CLIENT_SECRET`,
+  `GMAIL_API_REFRESH_TOKEN`, `GMAIL_SENDER_EMAIL` (preferred), and/or
+  `MAILJET_API_KEY`, `MAILJET_SECRET_KEY`, `MAILJET_SENDER_EMAIL`;
+  optional `OTP_PEPPER`, and for minting the Firebase link
+  `FIREBASE_SERVICE_ACCOUNT_JSON` + `FIREBASE_PROJECT=hamsa-hamdi-app`.
 - Limits: 60s between sends, 6/hour, 10/day per email; code 10 min, 5 tries.
