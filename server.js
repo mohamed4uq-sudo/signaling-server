@@ -2,6 +2,7 @@
 
 const http = require('http');
 const { WebSocketServer, WebSocket } = require('ws');
+const { handleAuth } = require('./auth');
 
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_ROOM_SIZE = 2;
@@ -10,7 +11,8 @@ const MAX_MESSAGE_BYTES = 64 * 1024;
 // roomId -> Set<WebSocket>
 const rooms = new Map();
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
+  if (await handleAuth(req, res)) return;
   if (req.url === '/' || req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ ok: true, service: 'signaling-server', rooms: rooms.size }));
