@@ -1,8 +1,11 @@
 'use strict';
 // Hamsa email OTP over direct HTTPS (no Firestore write on request, so a
 // Firestore 429/quota outage cannot block requesting a code).
-// Env on Render: MAILJET_API_KEY, MAILJET_SECRET_KEY, MAILJET_SENDER_EMAIL
-// (plain-text only), or GMAIL_SENDER_EMAIL + GMAIL_APP_PASSWORD.
+// Env on Render, in priority order: MAILJET_API_KEY, MAILJET_SECRET_KEY,
+// MAILJET_SENDER_EMAIL (plain-text only, HTTPS). Gmail SMTP
+// (GMAIL_SENDER_EMAIL + GMAIL_APP_PASSWORD) is used ONLY when Mailjet is
+// not configured: Render's free plan blocks outbound SMTP ports, so an
+// SMTP attempt there hangs instead of sending.
 // Optional, to mint the Firebase sign-in link after verification:
 // FIREBASE_SERVICE_ACCOUNT_JSON (full service-account JSON) and
 // FIREBASE_PROJECT (default hamsa-hamdi-app). Without it verify succeeds
@@ -16,6 +19,7 @@ const MAX_ATTEMPTS = 5;
 const MIN_INTERVAL_MS = 60 * 1000;
 const MAX_PER_HOUR = 6;
 const MAX_PER_DAY = 10;
+const SEND_TIMEOUT_MS = 15 * 1000;
 const EMAIL_RE = /^[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,}$/;
 
 const pepper = process.env.OTP_PEPPER
@@ -23,6 +27,14 @@ const pepper = process.env.OTP_PEPPER
   : crypto.randomBytes(32); // restart invalidates outstanding codes; acceptable (10 min TTL)
 const pending = new Map(); // requestId -> {email, hash, expiresAt, attempts}
 const sends = new Map(); // email -> [timestamps]
+
+// Log only a fixed error code — never the email, code, keys or body.
+function logAuthError(route, err) {
+  const raw = String((err && err.message) || '');
+  const code = /^[a-z][a-z0-9_]{0,40}$/.test(raw) ? raw
+    : String((err && err.name) || 'error').replace(/[^A-Za-z]/g, '') || 'error';
+  console.error(`[auth] ${route} failed: ${code}`);
+}
 
 function codeHash(requestId, email, code) {
   return crypto.createHmac('sha256', pepper)
@@ -46,7 +58,7 @@ function smtpSend({ host, port, user, pass, from, to, subject, text }) {
     const sock = secure
       ? tls.connect({ host, port, servername: host })
       : net.connect({ host, port });
-    sock.setTimeout(20000, () => { sock.destroy(); reject(new Error('smtp_timeout')); });
+    sock.setTimeout(SEND_TIMEOUT_MS, () => { sock.destroy(); reject(new Error('smtp_timeout')); });
     let buf = '';
     const steps = [
       null, // greeting
@@ -77,6 +89,11 @@ function smtpSend({ host, port, user, pass, from, to, subject, text }) {
   });
 }
 
+function mailjetConfigured() {
+  return Boolean(process.env.MAILJET_API_KEY && process.env.MAILJET_SECRET_KEY
+    && process.env.MAILJET_SENDER_EMAIL);
+}
+
 async function sendMailjet(email, subject, text) {
   // Plain-text only (no HTMLPart, no tracking): HTML/tracked mail from a
   // gmail.com sender via Mailjet landed outside Hamdi's primary inbox
@@ -85,8 +102,11 @@ async function sendMailjet(email, subject, text) {
   const secret = process.env.MAILJET_SECRET_KEY;
   const from = process.env.MAILJET_SENDER_EMAIL;
   if (!key || !secret || !from) throw new Error('mail_not_configured');
-  const r = await fetch('https://api.mailjet.com/v3.1/send', {
+  let r;
+  try {
+    r = await fetch('https://api.mailjet.com/v3.1/send', {
     method: 'POST',
+    signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     headers: {
       'Content-Type': 'application/json',
       Authorization: 'Basic ' + Buffer.from(`${key}:${secret}`).toString('base64'),
@@ -100,7 +120,10 @@ async function sendMailjet(email, subject, text) {
       TrackClicks: 'disabled',
       ReplyTo: { Email: from, Name: 'همسة' },
     }] }),
-  });
+    });
+  } catch (e) {
+    throw new Error(e && e.name === 'TimeoutError' ? 'mailjet_timeout' : 'mailjet_network');
+  }
   const j = await r.json().catch(() => ({}));
   const ok = r.status === 200 && (j.Messages || []).every(m => m.Status === 'success');
   if (!ok) throw new Error('mailjet_' + r.status);
@@ -109,7 +132,11 @@ async function sendMailjet(email, subject, text) {
 async function sendCodeEmail(email, code, sender) {
   const subject = 'رمز دخولك لهمسة';
   const text = `رمز دخولك لهمسة هو: ${code}\nالرمز صالح 10 دقائق. ما تديهو لأي زول.`;
-  if (sender) { await sender({ to: email, subject, text }); return; }
+  if (sender) { await sender({ to: email, subject, text }); return 'test'; }
+  // Mailjet first over HTTPS. When it is configured, never fall back to
+  // SMTP: on Render free the SMTP ports are blocked and the attempt only
+  // hangs the login screen. A Mailjet failure surfaces fast instead.
+  if (mailjetConfigured()) { await sendMailjet(email, subject, text); return 'mailjet'; }
   const user = process.env.GMAIL_SENDER_EMAIL;
   const pass = (process.env.GMAIL_APP_PASSWORD || '').replace(/ /g, '');
   if (user && pass) {
@@ -118,9 +145,9 @@ async function sendCodeEmail(email, code, sender) {
       port: Number(process.env.SMTP_PORT) || 465,
       user, pass, from: user, to: email, subject, text,
     });
-    return;
+    return 'smtp';
   }
-  await sendMailjet(email, subject, text);
+  throw new Error('mail_not_configured');
 }
 
 async function firebaseAccessToken() {
@@ -135,7 +162,7 @@ async function firebaseAccessToken() {
   const sig = crypto.sign('RSA-SHA256', Buffer.from(unsigned), sa.private_key)
     .toString('base64url');
   const r = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    method: 'POST', signal: AbortSignal.timeout(SEND_TIMEOUT_MS), headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
       assertion: `${unsigned}.${sig}` }),
   });
@@ -150,7 +177,7 @@ async function mintSignInLink(email) {
   const project = process.env.FIREBASE_PROJECT || 'hamsa-hamdi-app';
   const r = await fetch(
     `https://identitytoolkit.googleapis.com/v1/projects/${project}/accounts:sendOobCode`,
-    { method: 'POST',
+    { method: 'POST', signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ requestType: 'EMAIL_SIGNIN', email,
         continueUrl: 'https://hamsa-hamdi.web.app/', canHandleCodeInApp: true,
@@ -167,7 +194,8 @@ async function requestOtp(email, sender) {
   if (rateLimited(email, now)) return { status: 429, body: { ok: false, error: 'rate_limited' } };
   const requestId = crypto.randomBytes(16).toString('hex');
   const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
-  await sendCodeEmail(email, code, sender); // throws gmail_not_configured / smtp_*
+  const provider = await sendCodeEmail(email, code, sender);
+  console.log(`[auth] request-otp sent via ${provider}`);
   pending.set(requestId, { email, hash: codeHash(requestId, email, code),
     expiresAt: now + TTL_MS, attempts: 0 });
   sends.get(email).push(now);
@@ -227,6 +255,7 @@ async function handleAuth(req, res) {
       : await verifyOtp(body.requestId, body.code);
     reply(r.status, r.body);
   } catch (e) {
+    logAuthError(req.url.replace('/auth/', ''), e);
     const known = ['mail_not_configured', 'oob_failed', 'firebase_token_failed'].includes(e.message);
     reply(known ? 503 : 502, { ok: false, error: known ? e.message : 'send_failed' });
   }

@@ -50,3 +50,16 @@ npm start
 - `hangup`
 
 الغرفة بتستوعب تلفونين بس. التالت بيجيهو `room-full`.
+
+## Email OTP (Hamsa)
+- `POST /auth/request-otp` {email} -> {ok, requestId}; sends a plain-text
+  6-digit code (no links/images), plain text only. No Firestore write.
+  Mailjet (HTTPS, 15s timeout) is tried first; Gmail SMTP is used only
+  when Mailjet is not configured (Render free blocks SMTP ports).
+- `POST /auth/verify-otp` {requestId, code} -> {ok, email, signInLink}.
+- Render env: `MAILJET_API_KEY`, `MAILJET_SECRET_KEY`,
+  `MAILJET_SENDER_EMAIL` (plain-text only, no HTML/tracking), or
+  `GMAIL_SENDER_EMAIL` + `GMAIL_APP_PASSWORD`; optional `OTP_PEPPER`,
+  and for minting the Firebase link `FIREBASE_SERVICE_ACCOUNT_JSON` +
+  `FIREBASE_PROJECT=hamsa-hamdi-app`.
+- Limits: 60s between sends, 6/hour, 10/day per email; code 10 min, 5 tries.
