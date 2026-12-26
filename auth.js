@@ -94,10 +94,13 @@ function mailjetConfigured() {
     && process.env.MAILJET_SENDER_EMAIL);
 }
 
-async function sendMailjet(email, subject, text) {
-  // Plain-text only (no HTMLPart, no tracking): HTML/tracked mail from a
-  // gmail.com sender via Mailjet landed outside Hamdi's primary inbox
-  // on 2026-12-26. Text-only transactional mail filters better.
+async function sendMailjet(email, subject, text, html) {
+  // Multipart (text + matching simple HTML), no tracking. A two-line
+  // text-only message with just a code looked like spam and landed in
+  // Hamdi's spam folder on 2026-12-26; a fuller, natural transactional
+  // message filters better. Root cause remains DMARC alignment: a
+  // gmail.com sender cannot be SPF/DKIM-aligned through Mailjet, so
+  // the app also tells the user to mark it "not spam" once.
   const key = process.env.MAILJET_API_KEY;
   const secret = process.env.MAILJET_SECRET_KEY;
   const from = process.env.MAILJET_SENDER_EMAIL;
@@ -116,6 +119,8 @@ async function sendMailjet(email, subject, text) {
       To: [{ Email: email }],
       Subject: subject,
       TextPart: text,
+      HTMLPart: html,
+      CustomID: 'hamsa-otp-' + Date.now(),
       TrackOpens: 'disabled',
       TrackClicks: 'disabled',
       ReplyTo: { Email: from, Name: 'همسة' },
@@ -130,13 +135,34 @@ async function sendMailjet(email, subject, text) {
 }
 
 async function sendCodeEmail(email, code, sender) {
-  const subject = 'رمز دخولك لهمسة';
-  const text = `رمز دخولك لهمسة هو: ${code}\nالرمز صالح 10 دقائق. ما تديهو لأي زول.`;
+  const subject = 'رمز الدخول إلى همسة';
+  const text = [
+    'أهلاً بيك في همسة،',
+    '',
+    'طلبت رمز دخول لحسابك في تطبيق همسة. رمز الدخول بتاعك هو:',
+    '',
+    code,
+    '',
+    'اكتب الرمز ده في شاشة الدخول في التطبيق. الرمز صالح لمدة 10 دقائق بس،',
+    'وما تشاركو مع أي زول — فريق همسة ما حيطلبو منك أبداً.',
+    '',
+    'لو ما طلبت الرمز ده، تجاهل الرسالة دي وحسابك آمن.',
+    '',
+    'مع تحيات فريق همسة',
+  ].join('\n');
+  const html = '<div dir="rtl" style="font-family:Arial,sans-serif;font-size:16px;line-height:1.8;color:#222">'
+    + '<p>أهلاً بيك في همسة،</p>'
+    + '<p>طلبت رمز دخول لحسابك في تطبيق همسة. رمز الدخول بتاعك هو:</p>'
+    + `<p style="font-size:32px;font-weight:bold;letter-spacing:6px;text-align:center" dir="ltr">${code}</p>`
+    + '<p>اكتب الرمز ده في شاشة الدخول في التطبيق. الرمز صالح لمدة 10 دقائق بس، '
+    + 'وما تشاركو مع أي زول — فريق همسة ما حيطلبو منك أبداً.</p>'
+    + '<p>لو ما طلبت الرمز ده، تجاهل الرسالة دي وحسابك آمن.</p>'
+    + '<p>مع تحيات فريق همسة</p></div>';
   if (sender) { await sender({ to: email, subject, text }); return 'test'; }
   // Mailjet first over HTTPS. When it is configured, never fall back to
   // SMTP: on Render free the SMTP ports are blocked and the attempt only
   // hangs the login screen. A Mailjet failure surfaces fast instead.
-  if (mailjetConfigured()) { await sendMailjet(email, subject, text); return 'mailjet'; }
+  if (mailjetConfigured()) { await sendMailjet(email, subject, text, html); return 'mailjet'; }
   const user = process.env.GMAIL_SENDER_EMAIL;
   const pass = (process.env.GMAIL_APP_PASSWORD || '').replace(/ /g, '');
   if (user && pass) {
@@ -191,13 +217,24 @@ async function requestOtp(email, sender) {
   email = String(email || '').trim().toLowerCase();
   if (!EMAIL_RE.test(email)) return { status: 400, body: { ok: false, error: 'invalid_email' } };
   const now = Date.now();
+  // Idempotent re-request: if a code was already sent to this email in
+  // the last minute (e.g. the phone timed out on a Render cold start
+  // after the email went out), hand back the SAME requestId instead of
+  // rate-limiting — the code in the inbox stays usable.
+  for (const [id, rec] of pending) {
+    if (rec.email !== email) continue;
+    if (now > rec.expiresAt) { pending.delete(id); continue; }
+    if (now - rec.sentAt < MIN_INTERVAL_MS)
+      return { status: 200, body: { ok: true, requestId: id, reused: true } };
+    pending.delete(id); // superseded by the new code below
+  }
   if (rateLimited(email, now)) return { status: 429, body: { ok: false, error: 'rate_limited' } };
   const requestId = crypto.randomBytes(16).toString('hex');
   const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
   const provider = await sendCodeEmail(email, code, sender);
   console.log(`[auth] request-otp sent via ${provider}`);
   pending.set(requestId, { email, hash: codeHash(requestId, email, code),
-    expiresAt: now + TTL_MS, attempts: 0 });
+    expiresAt: now + TTL_MS, attempts: 0, sentAt: now });
   sends.get(email).push(now);
   return { status: 200, body: { ok: true, requestId } };
 }
@@ -220,8 +257,12 @@ async function verifyOtp(requestId, code, mint) {
     return { status: 401, body: { ok: false, error: 'wrong_code',
       attemptsLeft: MAX_ATTEMPTS - rec.attempts } };
   }
-  pending.delete(requestId);
+  // Mint BEFORE consuming the code: if completing the login fails
+  // (e.g. FIREBASE_SERVICE_ACCOUNT_JSON not set on Render), the same
+  // code stays usable instead of the app showing a generic busy error.
   const signInLink = await (mint || mintSignInLink)(rec.email);
+  if (!signInLink) return { status: 503, body: { ok: false, error: 'login_not_configured' } };
+  pending.delete(requestId);
   return { status: 200, body: { ok: true, email: rec.email, signInLink } };
 }
 
@@ -256,7 +297,7 @@ async function handleAuth(req, res) {
     reply(r.status, r.body);
   } catch (e) {
     logAuthError(req.url.replace('/auth/', ''), e);
-    const known = ['mail_not_configured', 'oob_failed', 'firebase_token_failed'].includes(e.message);
+    const known = ['mail_not_configured', 'oob_failed', 'firebase_token_failed', 'login_not_configured'].includes(e.message);
     reply(known ? 503 : 502, { ok: false, error: known ? e.message : 'send_failed' });
   }
   return true;
